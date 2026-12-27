@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Island</string>
+    <string name="island_service_label">Island Liquid Overlay</string>
+    <string name="island_service_description">Жидкий стеклянный динамический остров для управления музыкой, зарядкой и часами поверх всех экранов.</string>
+</resources>
