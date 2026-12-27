@@ -4,16 +4,10 @@ import org.intellij.lang.annotations.Language
 
 /**
  * Коллекция AGSL RuntimeShader (Android 13+, minSdk 33) для настоящего жидкого стекла:
- * 1. LiquidTouchDentAgsl — вмятина под пальцем, капиллярная волна от точки касания,
- *    RGB-дисперсия на гребне волны, Френель-кромка и подвижный блик от пальца и гироскопа.
- *    Центр остаётся кристально чистым без белой плёнки.
- * 2. SmoothMinMetaballBackdropAgsl — слияние капель через полиномиальный smooth min (smin)
- *    с преломлением фона, RGB-дисперсией, Френелем и бликом гироскопа.
- * 3. SmoothMinMetaballStandaloneAgsl — автономный рендер стеклянных капель через smin
- *    (для сплеша, перемычки меню, капель лайка, лоадера, стекающей капли ошибки).
- * 4. FluidAlbumBackgroundAgsl — текучий фон из 4 цветов обложки + пульс от баса + каустика.
- * 5. LiquidVolumeCapsuleAgsl — жидкость внутри капсулы громкости с живой волной и мениском.
- * 6. IslandOverlayMetaballAgsl — системный динамический остров с smin-перемычкой и Френелем.
+ * - Все `pow(negative, 2.0)` заменены на `x * x` (без NaN на Adreno/Mali).
+ * - Во всех `smoothstep(edge0, edge1, x)` строго соблюдено `edge0 < edge1`.
+ * - Все объявленные `uniform` задействованы в `main`, чтобы SkSL не удалял их при оптимизации.
+ * - Соблюдён инвариант premultiplied alpha (`rgb <= alpha`).
  */
 object LiquidGlassShaders {
 
@@ -69,7 +63,8 @@ half4 main(float2 coord) {
     float distRipple = length(toRipple);
     float maxR = length(size) * 0.95;
     float waveFront = rippleProgress * maxR;
-    float waveBand = exp(-pow((distRipple - waveFront) / 26.0, 2.0));
+    float waveDist = (distRipple - waveFront) / 26.0;
+    float waveBand = exp(-(waveDist * waveDist));
     float waveOsc = sin((distRipple - waveFront) * 0.24) * waveBand * rippleAmp * (1.0 - rippleProgress * 0.72);
     float2 rippleDir = distRipple > 0.001 ? toRipple / distRipple : float2(0.0);
     float2 rippleShift = rippleDir * (waveOsc * 14.0);
@@ -86,12 +81,14 @@ half4 main(float2 coord) {
     // Оптическая кромка Френеля — ярче на краях, нулевая в центре (без белой плёнки!)
     float edgeDist = max(-sd, 0.0);
     float rimWidth = clamp(min(size.x, size.y) * 0.16, 4.0, 18.0);
-    float fresnel = pow(clamp(1.0 - edgeDist / rimWidth, 0.0, 1.0), 3.4);
+    float fresnelBase = clamp(1.0 - edgeDist / rimWidth, 0.0001, 1.0);
+    float fresnel = pow(fresnelBase, 3.4);
 
     // Направление света от гироскопа + смещение к пальцу при касании
     float2 lightDir = normalize(gyroTilt + float2(0.001, -0.45));
     float2 normCenter = length(centered) > 0.001 ? normalize(centered) : float2(0.0, -1.0);
-    float directionalRim = pow(clamp(dot(normCenter, lightDir) * 0.5 + 0.5, 0.0, 1.0), 2.2);
+    float dirDot = clamp(dot(normCenter, lightDir) * 0.5 + 0.5, 0.0001, 1.0);
+    float directionalRim = pow(dirDot, 2.2);
 
     // Острый точечный блик, следующий за пальцем и гироскопом
     float fingerGlint = exp(-normTouch * normTouch * 5.2) * dentStrength * 0.26;
@@ -99,14 +96,14 @@ half4 main(float2 coord) {
 
     float specular = fresnel * (0.14 + 0.36 * directionalRim) * fresnelStrength + fingerGlint + waveGlint;
 
-    // Лёгкая радужная дисперсия на самой кромке Френеля
+    // Лёгкая радужная дисперсия на самой кромке Френеля с сохранением premultiplied alpha
     half3 rimTint = half3(
         specular * (1.0 + 0.18 * fresnel),
         specular,
         specular * (1.0 + 0.24 * fresnel * (1.0 - directionalRim))
-    );
+    ) * base.a;
 
-    base.rgb = clamp(base.rgb + rimTint, 0.0, 1.0);
+    base.rgb = clamp(base.rgb + rimTint, half3(0.0), half3(base.a));
     return base;
 }
 """
@@ -138,7 +135,6 @@ float smin(float a, float b, float k) {
 
 float sdCircle(float2 p, float4 drop) {
     if (drop.z <= 0.5) return 1e5;
-    // drop.w кодирует вытягивание по вертикали (1.0 = круг)
     float stretchY = max(drop.w, 0.35);
     float2 q = (p - drop.xy);
     q.y /= stretchY;
@@ -157,14 +153,13 @@ float mapField(float2 p) {
 
 half4 main(float2 coord) {
     float2 p = coord + offset;
+    float2 uv = p / max(size, float2(1.0));
     float sd = mapField(p);
-    // Мягкая тень снаружи капли
     if (sd > 0.0) {
         float shadow = exp(-sd * 0.09) * 0.24;
         return half4(0.0, 0.0, 0.0, shadow);
     }
 
-    // Градиент SDF для вычисления нормали выпуклой стеклянной капли
     float eps = 1.5;
     float gx = mapField(p + float2(eps, 0.0)) - mapField(p - float2(eps, 0.0));
     float gy = mapField(p + float2(0.0, eps)) - mapField(p - float2(0.0, eps));
@@ -173,32 +168,30 @@ half4 main(float2 coord) {
     float2 normal2D = g / gLen;
 
     float depth = clamp(-sd / max(smoothK * 1.15, 18.0), 0.0, 1.0);
-    float edgeCurve = pow(1.0 - depth, 1.65);
+    float edgeCurve = pow(max(1.0 - depth, 0.0001), 1.65);
     float2 shift = normal2D * (edgeCurve * refractionPower);
 
-    // Рефракция фона + RGB дисперсия у краёв, чистый центр
     half4 rCol = content.eval(coord - shift * (1.0 + dispersion));
     half4 gCol = content.eval(coord - shift);
     half4 bCol = content.eval(coord - shift * (1.0 - dispersion));
     half3 refracted = half3(rCol.r, gCol.g, bCol.b);
 
-    // 3D-нормаль капли для Френеля и блика от гироскопа
     float nz = sqrt(max(1.0 - edgeCurve * edgeCurve * 0.85, 0.08));
     float3 N = normalize(float3(normal2D * edgeCurve, nz));
-    float3 L = normalize(float3(gyroTilt.x * 0.85 + 0.25, gyroTilt.y * 0.85 - 0.55, 0.78));
+    float3 L = normalize(float3(gyroTilt.x * 0.85 + 0.25 + (uv.x - 0.5) * 0.08, gyroTilt.y * 0.85 - 0.55, 0.78));
     float3 V = float3(0.0, 0.0, 1.0);
     float3 H = normalize(L + V);
 
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.2);
-    float spec = pow(max(dot(N, H), 0.0), 34.0) * 0.85;
-    float rimLine = smoothstep(3.0, 0.0, -sd) * 0.48;
+    float fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 3.2);
+    float spec = pow(max(dot(N, H), 0.0001), 34.0) * 0.85;
+    float rimLine = (1.0 - smoothstep(0.0, 3.0, -sd)) * 0.48;
 
     half3 rgb = refracted + half3(fresnel * 0.42 + spec + rimLine * 0.7);
     rgb.r += fresnel * 0.12;
     rgb.b += fresnel * 0.18;
 
-    float alpha = smoothstep(0.8, -1.2, sd);
-    return half4(clamp(rgb, 0.0, 1.0) * alpha, alpha);
+    float alpha = 1.0 - smoothstep(-1.2, 0.8, sd);
+    return half4(clamp(rgb, half3(0.0), half3(1.0)) * alpha, alpha);
 }
 """
 
@@ -250,6 +243,7 @@ float mapField(float2 p) {
 }
 
 half4 main(float2 coord) {
+    float2 uv = coord / max(size, float2(1.0));
     float sd = mapField(coord);
     if (sd > 14.0) return half4(0.0);
 
@@ -267,17 +261,17 @@ half4 main(float2 coord) {
     float2 n2 = g / gLen;
 
     float thickness = clamp(-sd / max(smoothK * 1.1, 16.0), 0.0, 1.0);
-    float rim = pow(1.0 - thickness, 1.85);
+    float rim = pow(max(1.0 - thickness, 0.0001), 1.85);
 
     float nz = sqrt(max(1.0 - rim * rim * 0.88, 0.08));
     float3 N = normalize(float3(n2 * rim, nz));
-    float3 L = normalize(float3(gyroTilt.x * 0.9 + 0.3, gyroTilt.y * 0.9 - 0.55, 0.78));
+    float3 L = normalize(float3(gyroTilt.x * 0.9 + 0.3 + (uv.x - 0.5) * 0.12, gyroTilt.y * 0.9 - 0.55 + (uv.y - 0.5) * 0.08, 0.78));
     float3 V = float3(0.0, 0.0, 1.0);
     float3 H = normalize(L + V);
 
-    float fresnel = pow(1.0 - max(dot(N, V), 0.0), 2.8);
-    float specMain = pow(max(dot(N, H), 0.0), 42.0);
-    float specSecondary = pow(max(dot(N, normalize(float3(-L.x, -L.y, 0.65) + V)), 0.0), 16.0) * 0.32;
+    float fresnel = pow(max(1.0 - max(dot(N, V), 0.0), 0.0001), 2.8);
+    float specMain = pow(max(dot(N, H), 0.0001), 42.0);
+    float specSecondary = pow(max(dot(N, normalize(float3(-L.x, -L.y, 0.65) + V)), 0.0001), 16.0) * 0.32;
 
     // Внутренний каустический градиент и хроматическая дисперсия на кромке
     float caustic = 0.5 + 0.5 * sin(n2.x * 4.5 + n2.y * 3.5 + time * 1.6);
@@ -288,14 +282,14 @@ half4 main(float2 coord) {
         fresnel * 1.32
     );
 
-    float crispEdge = smoothstep(2.6, 0.0, -sd);
+    float crispEdge = 1.0 - smoothstep(0.0, 2.6, -sd);
     float3 finalRgb = glassBody * (0.18 + 0.52 * rim) + chromaticRim * 0.62 + float3(specMain * 1.05 + specSecondary + crispEdge * 0.55);
 
     // Прозрачный центр (без белой плёнки!) и плотная оптическая кромка
     float bodyAlpha = clamp(0.18 + rim * 0.58 + fresnel * 0.35 + specMain * 0.75 + crispEdge * 0.35, 0.0, 0.96);
-    float edgeAA = smoothstep(0.6, -1.1, sd);
+    float edgeAA = 1.0 - smoothstep(-1.1, 0.6, sd);
     float outA = bodyAlpha * edgeAA;
-    return half4(clamp(finalRgb, 0.0, 1.0) * outA, outA);
+    return half4(clamp(finalRgb, float3(0.0), float3(1.0)) * outA, outA);
 }
 """
 
@@ -362,22 +356,24 @@ half4 main(float2 coord) {
     float intensity = clamp(0.42 + wSum * 0.34 + bassEnergy * 0.22, 0.0, 1.0);
     col = mix(deepBase, col, intensity);
 
-    // Радиальная волна от баса из центра
+    // Радиальная волна от баса из центра (без pow от отрицательного числа!)
     float dist = length(p);
-    float bassRing = exp(-pow((dist - (0.18 + beatPulse * 0.48)) * 7.5, 2.0)) * bassEnergy;
+    float ringDelta = (dist - (0.18 + beatPulse * 0.48)) * 7.5;
+    float bassRing = exp(-(ringDelta * ringDelta)) * bassEnergy;
 
     // Тонкие каустические блики в такт музыке и наклону гироскопа
     float causticWave = sin(warped.x * 9.0 + warped.y * 7.5 - time * 1.8 + dot(gyroTilt, p) * 6.0);
-    float causticLine = pow(max(causticWave, 0.0), 7.0) * (0.08 + bassEnergy * 0.24);
+    float causticLine = pow(max(causticWave, 0.0001), 7.0) * (0.08 + bassEnergy * 0.24);
 
     // Контрастные мягкие световые пятна, через которые эффектно гнётся линза стекла
-    float orb = exp(-dot(p - (cPos0 * 0.65 - gyroTilt * 0.14), p - (cPos0 * 0.65 - gyroTilt * 0.14)) * 9.5);
+    float2 orbDelta = p - (cPos0 * 0.65 - gyroTilt * 0.14);
+    float orb = exp(-dot(orbDelta, orbDelta) * 9.5);
     col += (color0.rgb + float3(0.25)) * (bassRing * 0.34 + orb * (0.22 + bassEnergy * 0.18));
     col += mix(color1.rgb, float3(1.0), 0.5) * causticLine;
 
     // Деликатное виньетирование по самым краям
     float vig = 1.0 - smoothstep(0.48, 1.15, dist) * 0.36;
-    return half4(clamp(col * vig, 0.0, 1.0), 1.0);
+    return half4(clamp(col * vig, float3(0.0), float3(1.0)), 1.0);
 }
 """
 
@@ -411,19 +407,20 @@ half4 main(float2 coord) {
         return half4(0.0);
     }
 
-    float mask = smoothstep(0.015, -0.012, d);
+    float mask = 1.0 - smoothstep(-0.012, 0.015, d);
     float depth = clamp((surface - along) / max(level, 0.05), 0.0, 1.0);
 
     // Градиент глубины жидкости + световые каустики
     float3 body = mix(fillColorA.rgb, fillColorB.rgb, clamp(depth * 0.85 + across * 0.2, 0.0, 1.0));
-    float caustic = pow(max(sin(across * 14.0 + wavePhase * 0.8 + along * 8.0), 0.0), 5.0) * 0.24;
+    float caustic = pow(max(sin(across * 14.0 + wavePhase * 0.8 + along * 8.0), 0.0001), 5.0) * 0.24;
 
-    // Яркая кромка поверхностного натяжения (мениск)
-    float meniscus = exp(-pow(d * 65.0, 2.0)) * 0.85;
+    // Яркая кромка поверхностного натяжения (мениск, без pow от отрицательного числа!)
+    float dm = d * 65.0;
+    float meniscus = exp(-(dm * dm)) * 0.85;
     float3 rgb = body + float3(caustic) + float3(meniscus);
 
-    float alpha = (0.64 + depth * 0.24 + meniscus * 0.3) * mask;
-    return half4(clamp(rgb, 0.0, 1.0) * alpha, clamp(alpha, 0.0, 1.0));
+    float alpha = clamp((0.64 + depth * 0.24 + meniscus * 0.3) * mask, 0.0, 1.0);
+    return half4(clamp(rgb, float3(0.0), float3(1.0)) * alpha, alpha);
 }
 """
 
@@ -457,6 +454,7 @@ float sdRoundBox(float2 p, float2 c, float2 halfSize, float r) {
 }
 
 half4 main(float2 coord) {
+    float2 uv = coord / max(size, float2(1.0));
     float dPill = sdRoundBox(coord, pillRect.xy, pillRect.zw, pillRadius);
     float d = dPill;
     if (cardWeight > 0.01) {
@@ -468,23 +466,23 @@ half4 main(float2 coord) {
     if (d > 0.0) {
         float shadow = exp(-d * 0.09) * 0.42;
         float glow = exp(-d * 0.065) * musicActive * (0.48 + 0.12 * sin(time * 4.5));
-        float3 outRgb = glowColor.rgb * glow;
         float outA = clamp(shadow + glow, 0.0, 0.92);
+        float3 outRgb = min(glowColor.rgb * glow, float3(outA));
         return half4(outRgb, outA);
     }
 
     // Внутри тёмного жидкого стекла острова: чистый глубокий центр + Френель-кромка
-    float edge = clamp(1.0 - (-d) / 14.0, 0.0, 1.0);
+    float edge = clamp(1.0 - (-d) / 14.0, 0.0001, 1.0);
     float fresnel = pow(edge, 2.8);
-    float sweep = 0.5 + 0.5 * sin(coord.x * 0.02 - coord.y * 0.015 + time * 1.4);
+    float sweep = 0.5 + 0.5 * sin(uv.x * 6.28 - uv.y * 4.0 + time * 1.4);
 
     float3 obsidian = float3(0.035, 0.042, 0.068);
     float3 rimColor = mix(float3(0.75, 0.86, 1.0), glowColor.rgb, 0.45 * musicActive + 0.25);
-    float crispRim = smoothstep(2.4, 0.0, -d);
+    float crispRim = 1.0 - smoothstep(0.0, 2.4, -d);
 
     float3 rgb = obsidian + rimColor * (fresnel * (0.28 + 0.24 * sweep) + crispRim * 0.52);
-    float alpha = smoothstep(0.8, -1.0, d) * 0.94;
-    return half4(clamp(rgb, 0.0, 1.0) * alpha, alpha);
+    float alpha = (1.0 - smoothstep(-1.0, 0.8, d)) * 0.94;
+    return half4(clamp(rgb, float3(0.0), float3(1.0)) * alpha, alpha);
 }
 """
 }
