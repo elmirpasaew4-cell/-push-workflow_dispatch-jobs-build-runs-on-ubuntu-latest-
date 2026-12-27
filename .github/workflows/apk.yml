@@ -3,6 +3,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,8 +20,19 @@ jobs:
           gradle-version: '9.3.0'
       - name: Build Debug APK
         run: gradle assembleDebug --stacktrace
-      - name: Upload APK
+      - name: Rename APK for direct phone install
+        run: cp app/build/outputs/apk/debug/app-debug.apk Island-LiquidGlass-v2.0.0-debug.apk
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: apk
-          path: app/build/outputs/apk/debug/*.apk
+          path: Island-LiquidGlass-v2.0.0-debug.apk
+      - name: Publish direct APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete v2.0.0-liquid-glass --yes || true
+          git push origin :refs/tags/v2.0.0-liquid-glass || true
+          gh release create v2.0.0-liquid-glass Island-LiquidGlass-v2.0.0-debug.apk \
+            --title "Island Liquid Glass Player v2.0.0" \
+            --notes "Нативный Android-плеер (minSdk 33) с Liquid Glass (Backdrop 1.0.6 + AGSL RuntimeShader), пружинным движком Motion.kt, Media3 ExoPlayer, системным Островом (IslandService) и тестером 21+ анимаций."
